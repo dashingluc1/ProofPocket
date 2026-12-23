@@ -20,7 +20,7 @@ jobs:
         with:
           node-version: "22"
       - name: Install read-only probe dependencies
-        run: npm install --no-save @primuslabs/network-core-sdk@0.1.19 ethers@5 ws@8
+        run: npm install --no-save @primuslabs/network-core-sdk@0.1.19 ethers@5 ws@8 tslib@2
       - name: Discover current Base Sepolia registry and test real WebSocket handshakes
         run: |
           cat > /tmp/primus-worker-probe.cjs <<'EOF'
