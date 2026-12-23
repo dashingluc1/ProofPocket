@@ -1,0 +1,163 @@
+name: Primus registered-worker network probe
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/primus-worker-netcheck.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  websocket-probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install read-only probe dependencies
+        run: npm install --no-save @primuslabs/network-core-sdk@0.1.19 ethers@5 ws@8
+      - name: Discover current Base Sepolia registry and test real WebSocket handshakes
+        run: |
+          cat > /tmp/primus-worker-probe.cjs <<'EOF'
+          const { ethers } = require("ethers");
+          const { PrimusNetwork } = require("@primuslabs/network-core-sdk");
+          const WebSocket = require("ws");
+
+          const CHAIN_ID = 84532;
+          const RPC_URL = "https://sepolia.base.org";
+          const LAST_KNOWN = [
+            "d511b29f688cd0c2d7d9ec3e148e51b63a5390cf-18080.dstack-base-prod7.phala.network",
+            "d46ef12c3a156081912668455f9efbce3cf77d3c-18080.dstack-base-prod7.phala.network",
+            "9364ee04857b825a2eddc8ade6c8e3ee5eb8c7f1-18080.dstack-base-prod7.phala.network",
+            "7dde9d0e31bad1052c24841dce8ea1062f2a32eb-18080.dstack-base-prod7.phala.network",
+            "3b5e4f6ca1ab51d28c4db7d39ba16a96d117e453-18080.dstack-base-prod9.phala.network",
+            "511294cfc5401f494b1f3fb3dc64ef75318a7647-18080.dstack-base-prod6.phala.network",
+            "test-network-node1.primuslabs.xyz",
+            "test-network-node2.primuslabs.xyz",
+            "test-network-node3.primuslabs.xyz",
+            "test-network-node4.primuslabs.xyz"
+          ];
+
+          function normalize(value) {
+            let raw = String(value || "").trim();
+            if (/^https:\/\//i.test(raw)) raw = "wss://" + raw.slice(8);
+            else if (/^http:\/\//i.test(raw)) raw = "wss://" + raw.slice(7);
+            else if (/^ws:\/\//i.test(raw)) raw = "wss://" + raw.slice(5);
+            else if (!/^wss:\/\//i.test(raw)) raw = "wss://" + raw;
+            const u = new URL(raw);
+            u.protocol = "wss:";
+            u.pathname = "/algoproxy";
+            u.search = "";
+            u.hash = "";
+            return u.toString();
+          }
+
+          function handshake(url, timeoutMs = 10000) {
+            return new Promise(resolve => {
+              let finished = false;
+              let ws;
+              const finish = result => {
+                if (finished) return;
+                finished = true;
+                clearTimeout(timer);
+                try { ws?.terminate(); } catch {}
+                resolve({ url, ...result });
+              };
+              const timer = setTimeout(() => finish({ result: "TIMEOUT", error: "No WebSocket opening handshake before deadline" }), timeoutMs + 1000);
+              try {
+                ws = new WebSocket(normalize(url), { handshakeTimeout: timeoutMs, perMessageDeflate: false });
+                ws.once("open", () => finish({ result: "HANDSHAKE_OPEN" }));
+                ws.once("unexpected-response", (_req, res) => {
+                  const statusCode = res.statusCode;
+                  res.resume();
+                  finish({ result: "HTTP_UPGRADE_REJECTED", statusCode });
+                });
+                ws.once("error", error => finish({ result: "ERROR", code: error.code || null, error: String(error.message || error).slice(0, 220) }));
+                ws.once("close", (code, reason) => {
+                  if (!finished) finish({ result: "CLOSED_BEFORE_OPEN", closeCode: code, reason: reason.toString().slice(0, 120) });
+                });
+              } catch (error) {
+                finish({ result: "ERROR", error: String(error.message || error).slice(0, 220) });
+              }
+            });
+          }
+
+          async function main() {
+            const provider = new ethers.providers.JsonRpcProvider(RPC_URL);
+            const wallet = ethers.Wallet.createRandom().connect(provider);
+            const primus = new PrimusNetwork();
+            let registryCandidates = [];
+            let registrySummary = null;
+
+            try {
+              await primus.init(wallet, CHAIN_ID, "wasm");
+              const node = primus?._nodeContract?.contractInstance?.contractInstance;
+              if (!node || typeof node.nodeAttestors !== "function" || typeof node.getNodeInfo !== "function") {
+                throw new Error("SDK node registry methods unavailable");
+              }
+              const attestors = [];
+              for (let i = 0; i < 256; i++) {
+                try {
+                  const address = await node.nodeAttestors(i);
+                  if (!address || /^0x0{40}$/i.test(address)) break;
+                  attestors.push(address);
+                } catch { break; }
+              }
+              const infos = await Promise.all(attestors.map(async address => {
+                try {
+                  const info = await node.getNodeInfo(address);
+                  return {
+                    attestor: address,
+                    status: Number(info?.status ?? -1),
+                    urls: Array.isArray(info?.urls) ? info.urls.filter(x => typeof x === "string" && x.trim()) : []
+                  };
+                } catch (e) {
+                  return { attestor: address, status: -1, urls: [], error: String(e.message || e).slice(0, 160) };
+                }
+              }));
+              registryCandidates = infos.flatMap(info => info.urls.map(url => ({
+                attestor: info.attestor, status: info.status, url
+              })));
+              registrySummary = {
+                source: "live Base Sepolia node registry",
+                attestorCount: attestors.length,
+                active: registryCandidates.filter(x => x.status === 1).length,
+                inactive: registryCandidates.filter(x => x.status !== 1).length,
+                candidates: registryCandidates
+              };
+            } catch (error) {
+              registrySummary = { source: "live registry read failed", error: String(error.message || error).slice(0, 300) };
+            }
+
+            const candidates = registryCandidates.length
+              ? registryCandidates
+              : LAST_KNOWN.map(url => ({ status: url.includes("d511b29f") ? 1 : 0, url, source: "last-known snapshot 2026-12-23 16:24 UTC" }));
+
+            const unique = [...new Map(candidates.map(x => [x.url, x])).values()];
+            const results = await Promise.all(unique.map(async item => ({
+              ...item,
+              eligibleByRegistry: item.status === 1,
+              ...(await handshake(item.url))
+            })));
+
+            console.log("PRIMUS_ALT_NETWORK_RESULT=" + JSON.stringify({
+              runner: "GitHub-hosted ubuntu-latest",
+              chainId: CHAIN_ID,
+              registry: registrySummary,
+              results,
+              activeHandshakeSuccesses: results.filter(x => x.eligibleByRegistry && x.result === "HANDSHAKE_OPEN").length,
+              inactiveHandshakeSuccesses: results.filter(x => !x.eligibleByRegistry && x.result === "HANDSHAKE_OPEN").length
+            }));
+          }
+
+          main().catch(error => {
+            console.error("PROBE_FATAL", error);
+            process.exitCode = 1;
+          });
+          EOF
+          node /tmp/primus-worker-probe.cjs
