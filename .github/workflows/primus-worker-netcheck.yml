@@ -160,4 +160,4 @@ jobs:
             process.exitCode = 1;
           });
           EOF
-          node /tmp/primus-worker-probe.cjs
+          NODE_PATH="$GITHUB_WORKSPACE/node_modules" node /tmp/primus-worker-probe.cjs
